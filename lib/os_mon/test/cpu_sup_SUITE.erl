@@ -34,6 +34,9 @@
 -export([load_api/1]).
 -export([util_api/1, util_values/1]).
 -export([port/1]).
+-export([port_receive_util_fragments/1,
+         port_receive_util_large/1, port_receive_util_garbage/1,
+         port_receive_util_timeout/1]).
 -export([terminate/1, unavailable/1, restart/1]).
 
 init_per_suite(Config) when is_list(Config) ->
@@ -60,7 +63,17 @@ suite() ->
     [{ct_hooks,[ts_install_cth]},
      {timetrap,{minutes,1}}].
 
-all() -> 
+all() ->
+    %% The util-parser cases are pure and run on every platform.
+    util_parser_cases() ++ os_specific_cases().
+
+util_parser_cases() ->
+    [port_receive_util_fragments,
+     port_receive_util_large,
+     port_receive_util_garbage,
+     port_receive_util_timeout].
+
+os_specific_cases() ->
     case os:type() of
         {unix, sunos} ->
             [load_api, util_api, util_values, port, unavailable];
@@ -269,6 +282,93 @@ port(Config) when is_list(Config) ->
         _ ->
             {skip, os_pid_not_found }
     end.
+
+%% Deliver one valid response whole, then split at every possible byte
+%% boundary (inside every 32-bit field, across the header/body boundary, and
+%% throughout the processor entries), then one byte per message.
+port_receive_util_fragments(_Config) ->
+    {Payload, Expected} = sample_util(3),
+
+    Expected = parse_fragments([Payload]),
+
+    lists:foreach(
+      fun(Pos) ->
+	      {Left, Right} = lists:split(Pos, Payload),
+	      Expected = parse_fragments([Left, Right])
+      end,
+      lists:seq(1, length(Payload) - 1)),
+
+    Expected = parse_fragments([[Byte] || Byte <- Payload]),
+    ok.
+
+%% A large synthetic processor count, split mid-payload, exercises the
+%% NP*NE*8 size calculation at realistic magnitude.
+port_receive_util_large(_Config) ->
+    {Payload, Expected} = sample_util(64),
+    {A, B} = lists:split(length(Payload) div 2, Payload),
+    Expected = parse_fragments([A, B]),
+    64 = length(Expected),
+    ok.
+
+%% Surplus bytes beyond the declared payload must reach port_receive_cpu_util
+%% and surface as {port_garbage,_}, even when the response is fragmented.
+port_receive_util_garbage(_Config) ->
+    {Payload, _} = sample_util(2),
+    Oversized = Payload ++ [16#AA, 16#BB, 16#CC],
+    {A, B} = lists:split(20, Oversized),
+    {'EXIT', {port_garbage, _}} = (catch parse_fragments([A, B])),
+    ok.
+
+%% A response that never completes must timeout
+port_receive_util_timeout(_Config) ->
+    {Payload, _} = sample_util(2),
+    Port = make_ref(),
+
+    %% Incomplete header.
+    {HeaderPartial, _} = lists:split(5, Payload),
+    self() ! {Port, {data, HeaderPartial}},
+    {'EXIT', timeout_util} =
+        (catch cpu_sup:port_receive_util(Port, 0)),
+
+    %% Complete header, incomplete body.
+    {BodyPartial, _} = lists:split(9, Payload),
+    self() ! {Port, {data, BodyPartial}},
+    {'EXIT', timeout_util} =
+        (catch cpu_sup:port_receive_util(Port, 0)),
+    ok.
+
+%% Deliver a payload as the given list of fragments (each becomes one
+%% {data,_} message) and return whatever port_receive_util/2 parses.
+parse_fragments(Fragments) ->
+    Port = make_ref(),
+    lists:foreach(fun(F) -> self() ! {Port, {data, F}} end, Fragments),
+    cpu_sup:port_receive_util(Port, 0).
+
+%% A full util payload for NP processors (NE = 3 entries each: cpu_id, user,
+%% idle) together with the list of parsed records expected back, ascending.
+sample_util(NP) ->
+    Blocks = [cpu_block(Cpu) || Cpu <- lists:seq(0, NP - 1)],
+    Payload = enc32(NP) ++ enc32(3) ++ lists:append([Bytes || {Bytes, _} <- Blocks]),
+    Expected = [Rec || {_, Rec} <- Blocks],
+    {Payload, Expected}.
+
+%% One processor's entry block and the cpu_util record it should parse to.
+%% Tag ids: 0 = cpu_id, 1 = user, 5 = idle (see cpu_sup.erl).
+cpu_block(Cpu) ->
+    User = 100 + Cpu,
+    Idle = 200 + Cpu,
+    Bytes = enc32(0) ++ enc32(Cpu) ++
+	    enc32(1) ++ enc32(User) ++
+	    enc32(5) ++ enc32(Idle),
+    {Bytes, {cpu_util, Cpu, [{user, User}], [{idle, Idle}]}}.
+
+%% Encode an unsigned 32-bit integer as 4 big-endian bytes, matching the
+%% cpu_sup port program's wire format.
+enc32(N) ->
+    [(N bsr 24) band 16#FF,
+     (N bsr 16) band 16#FF,
+     (N bsr 8)  band 16#FF,
+     N band 16#FF].
 
 terminate(Config) when is_list(Config) ->
     ok = application:set_env(os_mon, start_cpu_sup, false),

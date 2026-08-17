@@ -79,7 +79,7 @@ accessible by `cpu_sup`. If it is not, `cpu_sup` will terminate.
 -export([dummy_reply/1]).
 
 %% For testing
--export([ping/0]).
+-export([ping/0, port_receive_util/2]).
 
 %% gen_server callbacks
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
@@ -806,16 +806,40 @@ port_receive_uint32(Port, Timeout, D) ->
 	{Port, {data, ND}} -> port_receive_uint32(Port, Timeout, D ++ ND)
     after Timeout -> exit(timeout_uint32) end.
 
+-doc false.
 port_receive_util(Port, Timeout) ->
+    port_receive_util(Port, Timeout, [], 0, undefined).
+
+
+port_receive_util(_Port, _Timeout, Chunks, Len, Need)
+  when is_integer(Need), Len >= Need ->
+    [ NP3,NP2,NP1,NP0,
+      NE3,NE2,NE1,NE0
+    | CpuData ] = lists:append(lists:reverse(Chunks)),
+    port_receive_cpu_util(?INT32(NP3,NP2,NP1,NP0),
+			  ?INT32(NE3,NE2,NE1,NE0),
+			  CpuData, []);
+port_receive_util(Port, Timeout, Chunks, Len, Need) ->
     receive
-	{Port, {data, [ NP3,NP2,NP1,NP0,  % Number of processors
-		        NE3,NE2,NE1,NE0   % Number of entries per processor
-		      | CpuData]}} ->
-	    port_receive_cpu_util( ?INT32(NP3,NP2,NP1,NP0),
-				   ?INT32(NE3,NE2,NE1,NE0),
-				   CpuData, []);
+	{Port, {data, ND}} ->
+	    Chunks1 = [ND | Chunks],
+	    Len1 = Len + length(ND),
+	    Need1 = case Need of
+			undefined when Len1 >= 8 -> util_size(Chunks1);
+			_ -> Need
+		    end,
+	    port_receive_util(Port, Timeout, Chunks1, Len1, Need1);
 	{'EXIT', Port, Reason} -> exit({port_exit, Reason})
     after Timeout -> exit(timeout_util) end.
+
+%% Total response size in bytes, read from the 8-byte header at the front of
+%% the (reverse-ordered) chunk list.  Called once, when the header first
+%% becomes complete.
+util_size(Chunks) ->
+    [ NP3,NP2,NP1,NP0,
+      NE3,NE2,NE1,NE0
+    | _ ] = lists:append(lists:reverse(Chunks)),
+    8 + ?INT32(NP3,NP2,NP1,NP0) * ?INT32(NE3,NE2,NE1,NE0) * 8.
 
 % per processor receive loop
 port_receive_cpu_util(0, _NE, [], CpuList) ->
